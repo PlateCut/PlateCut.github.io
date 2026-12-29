@@ -11,12 +11,13 @@
 """
 import math
 import geom
+import pocket
 from geom import (fit_arcs, dist, ang, sweep, seg_start, seg_end, seg_len, poly, area, inside, bbox, transform, normalize_circle,
                   classify, orient_material_right, offset_left, is_closed, rotate_start, _seg_x)
 
 DEFAULTS = {
     'overcut': 0.1, 'clear_z': 8.0, 'end_z': 25.0, 'feed_plane': 2.0, 'air_feed': 1200.0, 'air_gap': 0.2,
-    'rapid': 5000.0, 'margin': 3.0, 'spacing': 3.0, 'stepover': 0.5, 'pocket': 'contour', 'allow_rotate': True,
+    'rapid': 5000.0, 'margin': 3.0, 'spacing': 3.0, 'stepover': 0.5, 'pocket': 'offset', 'finish_allow': 0.0, 'allow_rotate': True,
 }
 
 
@@ -76,8 +77,21 @@ def prepare_part(part, tool_dia):
     holes = [c for c in contour if c[1]]; outers = [c for c in contour if not c[1]]
     holes = _nn_order(holes)
     pockets = []
+    hole_bb = [geom.bbox([lp]) for lp, lvl in classify(thr) if lvl % 2 == 1]
+    def is_thru(lp):                                                # 槽裡的「島」其實是穿孔（之後會切穿）→ 不當島，整塊一起挖（不然繞孔那圈會切到槽壁）
+        b = geom.bbox([lp]); return any(all(abs(b[i] - h[i]) < 0.02 for i in range(4)) for h in hole_bb)
     for pk in sorted(part.get('pockets') or [], key=lambda p: p['depth']):
         loops = [normalize_circle(lp) if pk.get('open') else fit_arcs(normalize_circle(lp)) for lp in pk['loops']]   # 有開放邊的不合併（要對得上開放邊）
+        cls = classify(loops)
+        if any(lvl % 2 == 1 and is_thru(lp) for lp, lvl in cls):
+            # 繞孔那圈（刀心）會跑出槽的外圈 → 那個孔不當島；有空間繞的（沉頭孔）照樣當島，省時間
+            outs = [poly(o, deg=6) for o, _ in [(offset_left(orient_material_right(lp, True), r)[0], 0) for lp, lvl in cls if lvl % 2 == 0] if o]
+            def clash(lp):
+                o, _w = offset_left(orient_material_right(lp, False), r)
+                if not o: return True
+                P = poly(o, deg=6)
+                return not all(any(inside(q, O) for O in outs) for q in P[::3])
+            loops = [lp for lp, lvl in cls if not (lvl % 2 == 1 and is_thru(lp) and clash(lp))]
         opens = [tuple(m) for m in pk.get('open') or []]           # 開放的邊（碰到零件外面）：刀要切出去
         items = []
         for lp, lvl in classify(loops):
@@ -433,6 +447,20 @@ class NCWriter:
         if core:
             self.cut_lines(core, depth, prev_depth, pls + [poly(rings[0], deg=6)] if rings else pls); first = False
         n = 0
+        rings = list(rings)
+        if len(rings) > 2:                                # 粗加工的圈：下一圈挑「直線走得到、最近的」，少繞路；精修邊（最後幾圈）順序不動
+            nfin = sum(1 for _ in fin_loops) if (fin_loops := getattr(self, '_fin', None)) else 0
+            rough, tail = (rings[:-nfin], rings[-nfin:]) if nfin else (rings, [])
+            order = []; cur = seg_start(rough[0][0]) if rough else None
+            left = [(lp, [seg_start(s_) for s_ in lp]) for lp in rough]
+            while left:
+                cand = sorted(range(len(left)), key=lambda k: min(dist(p, cur) for p in left[k][1]))
+                pick = cand[0]
+                for k in cand[:6]:                         # 最近的幾個裡面，先挑直線走得到的
+                    q = min(left[k][1], key=lambda p: dist(p, cur))
+                    if _link_ok(cur, q, pls): pick = k; break
+                lp, _ = left.pop(pick); order.append(lp); cur = seg_start(lp[0])
+            rings = order + tail
         for lp in rings:
             cur = (self.x, self.y)
             if not first:
@@ -442,10 +470,24 @@ class NCWriter:
             if first: self.go_to(a, prev_depth, depth); first = False
             elif dist(cur, a) > 1e-4:
                 if _link_ok(cur, a, pls): self._mv('G1', x=a[0], y=a[1], f=f)
-                else: self.retract(); self.go_to(a, prev_depth, depth); self.ring_runs += 1
+                else:
+                    way = None
+                    try: way = pocket.route(pls, cur, a, lambda p, q: _link_ok(p, q, pls))   # 在槽裡繞過島，不抬刀
+                    except Exception: way = None
+                    if way:
+                        for q in way: self._mv('G1', x=q[0], y=q[1], f=f)
+                    else: self.retract(); self.go_to(a, prev_depth, depth); self.ring_runs += 1
             self.cut_loop(lp); n += 1
         self.retract(); self.ring_runs += 1
         return n
+
+    def cut_oneway(self, pts_pairs, depth, prev_depth):
+        """單向：每一刀切完抬刀回去，下一刀同方向."""
+        f = self.mat['feed']
+        for k, (a, b) in enumerate(pts_pairs):
+            if k: self.retract()
+            self.go_to(a, prev_depth, depth); self.raster_plunges += 1
+            self._mv('G1', x=b[0], y=b[1], f=f)
 
     def cut_lines(self, pts_pairs, depth, prev_depth, pls):
         """口袋來回掃：能直接連就在底下連（不出界），不行就抬刀換位置."""
@@ -507,20 +549,43 @@ def make_nc(placed, thickness, tool, mat, st, trim=None):
             t0 = w_time(); lays = layers(pk['depth'], step)
             outer = [lp for lp, isl in pk['loops'] if not isl]
             if not outer: continue
-            rg = pocket_rings(pk['loops'], stepover) if st.get('pocket', 'contour') == 'contour' else None
-            if rg:                                        # 沿輪廓一圈一圈（從中間往外，不抬刀）
-                rings, core = rg; pls = [poly(lp, deg=6) for lp, _ in pk['loops']]; prev = 0.0
+            mode = {'contour': 'offset'}.get(st.get('pocket', 'offset'), st.get('pocket', 'offset'))
+            rg = None
+            if mode in ('offset', 'offset_out'):          # 平行環切：距離場等高線，一圈一圈（島、窄、分岔都處理）
+                pls = [poly(lp, deg=6) for lp, _ in pk['loops']]
+                try:
+                    a0 = area(outer[0]) if outer else 1
+                    R = pocket.rings(pls, stepover, ccw=a0 > 0)
+                    R = [[('L', lp[i], lp[(i + 1) % len(lp)]) for i in range(len(lp))] for lp in R]
+                    fin = [lp for lp, isl in pk['loops'] if isl] + [lp for lp, isl in pk['loops'] if not isl]
+                    semi = []                             # 精修前先走一圈離邊 0.1：最後精修只吃 0.1，細刀不會被推開、尺寸才準
+                    FA = float(st.get('finish_allow', 0.1))
+                    for lp, isl in pk['loops']:
+                        if FA <= 0: break
+                        a1 = abs(area(lp))
+                        for dd in (FA, -FA):
+                            o, _w = offset_left(lp, dd)
+                            if o and ((abs(area(o)) > a1) if isl else (abs(area(o)) < a1)): semi.append(o); break
+                    rg = ((R + semi + fin) if mode == 'offset' else (R[::-1] + semi + fin), [])
+                    w._fin = semi + fin
+                except Exception:
+                    rg = None
+            if rg:                                        # 沿輪廓一圈一圈（不抬刀），最後精修邊
+                rings, core = rg; prev = 0.0
                 for d in lays:
                     if not started: w.header(*(core[0][0] if core else seg_start(rings[0][0]))); started = True
                     expected += w.cut_rings(rings, core, d, prev, pls); prev = d
                 stat('pocket', pk['depth'], lays, t0)
                 continue
             rast, pls = pocket_raster(pk['loops'], stepover)
+            if mode == 'oneway': rast = [(a, b) if a[0] <= b[0] else (b, a) for a, b in rast]     # 單向：每一刀都同方向
             prev = 0.0
             for d in lays:
                 if rast:
                     if not started: w.header(*rast[0][0]); started = True
-                    w.cut_lines(rast, d, prev, pls); w.retract()
+                    if mode == 'oneway': w.cut_oneway(rast, d, prev)
+                    else: w.cut_lines(rast, d, prev, pls)
+                    w.retract()
                 for lp, isl in pk['loops']:
                     p = seg_start(lp[0])
                     if not started: w.header(*p); started = True
